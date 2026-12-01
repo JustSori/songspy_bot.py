@@ -27,7 +27,6 @@ from telegram.ext import (
 from telegram.error import BadRequest, Forbidden
 from shazamio import Shazam
 
-# ─────────── تنظیمات ───────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_ID", "0").split(",") if x.strip().isdigit()]
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "").strip()
@@ -44,7 +43,6 @@ if not BOT_TOKEN or len(BOT_TOKEN) < 20:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ─────────── دیتابیس ───────────
 con = sqlite3.connect("users.db", check_same_thread=False)
 db_lock = Lock()
 with db_lock:
@@ -178,14 +176,6 @@ def cache_del(key):
     except Exception:
         pass
 
-def cleanup_orphan_favs():
-    try:
-        with db_lock:
-            con.execute("DELETE FROM favorites WHERE hist_id NOT IN (SELECT id FROM history)")
-            con.commit()
-    except Exception:
-        pass
-
 def log_history(user_id, title, artist, cover=""):
     try:
         with db_lock:
@@ -234,7 +224,6 @@ def toggle_fav(uid, hid):
             con.execute("DELETE FROM favorites WHERE user_id=? AND hist_id=?", (uid, hid))
             con.commit()
             return False
-        # مطمئن شو hist_id واقعاً هست
         if not con.execute("SELECT 1 FROM history WHERE id=?", (hid,)).fetchone():
             return False
         con.execute("INSERT OR IGNORE INTO favorites (user_id, hist_id, created) VALUES (?,?,?)", (uid, hid, int(time.time())))
@@ -304,7 +293,6 @@ async def nav_push(user_id, msg_id):
     user_nav[user_id] = lst[-5:]
 
 async def safe_send_message(context, chat_id, text, reply_markup=None):
-    # تلاش با HTML، اگر تگ خراب بود بدون پارس‌مود بفرست
     try:
         return await context.bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     except BadRequest:
@@ -342,8 +330,10 @@ def register(key, data):
     pending[key] = data
     t = timers.pop(key, None)
     if t:
-        try: t.cancel()
-        except Exception: pass
+        try:
+            t.cancel()
+        except Exception:
+            pass
     try:
         timers[key] = asyncio.get_running_loop().call_later(PENDING_TTL, expire, key)
     except Exception:
@@ -441,7 +431,8 @@ def make_audio_thumb(cover_url, tag):
         if os.path.exists(raw) and 0 < os.path.getsize(raw) < 200*1024:
             rm(fixed)
             return raw
-        rm(raw); rm(fixed)
+        rm(raw)
+        rm(fixed)
         return None
     except Exception:
         return None
@@ -471,7 +462,6 @@ async def search_tracks(text, limit=6):
         logger.error(e)
     return out
 
-# ─────────── ظاهر ───────────
 def build_caption(info, src_url, bot_username):
     t = html.escape(f"{info['title']} — {info['artist']}")
     name = html.escape(BOT_NAME)
@@ -634,8 +624,10 @@ async def send_mp3_auto(chat_id, query, context, reply_to_msg, title=None, perfo
     try:
         path = await asyncio.to_thread(download_song_file, query, base)
         if cover_task:
-            try: thumb_path = await cover_task
-            except Exception: thumb_path = None
+            try:
+                thumb_path = await cover_task
+            except Exception:
+                thumb_path = None
         if not path or not os.path.exists(path):
             return False
         if os.path.getsize(path) > MAX_BYTES:
@@ -651,17 +643,18 @@ async def send_mp3_auto(chat_id, query, context, reply_to_msg, title=None, perfo
             return True
         finally:
             try:
-                if thumb_file: thumb_file.close()
+                if thumb_file:
+                    thumb_file.close()
             except Exception:
                 pass
     except Exception as e:
         logger.exception(e)
         return False
     finally:
-        if thumb_path: rm(thumb_path)
+        if thumb_path:
+            rm(thumb_path)
         cleanup_base(base)
 
-# ─────────── ارسال لیست‌ها (نسخه نهایی و بدون ارور) ───────────
 async def send_history(context, user_id, chat_id):
     try:
         rows = get_history(user_id)
@@ -671,10 +664,12 @@ async def send_history(context, user_id, chat_id):
     await clear_nav(context, user_id, chat_id)
     if not rows:
         m = await safe_send_message(context, chat_id, box("🔵 آهنگ‌های من", "هنوز آهنگی نفرستادی. 🎧\nیه ویس یا اسم بفرست تا ذخیره بشه. 👇"))
-        if m: await nav_push(user_id, m.message_id)
+        if m:
+            await nav_push(user_id, m.message_id)
         return
     m = await safe_send_message(context, chat_id, format_history_text(rows), build_history_keyboard(rows, user_id))
-    if m: await nav_push(user_id, m.message_id)
+    if m:
+        await nav_push(user_id, m.message_id)
 
 async def send_favs(context, user_id, chat_id):
     try:
@@ -685,12 +680,13 @@ async def send_favs(context, user_id, chat_id):
     await clear_nav(context, user_id, chat_id)
     if not rows:
         m = await safe_send_message(context, chat_id, box("🔵 علاقه‌مندی‌ها", "هنوز علاقه‌مندی نداری. از لیست آهنگ‌ها روی 🤍 بزن. 👇"))
-        if m: await nav_push(user_id, m.message_id)
+        if m:
+            await nav_push(user_id, m.message_id)
         return
     m = await safe_send_message(context, chat_id, format_fav_text(rows), build_history_keyboard(rows, user_id))
-    if m: await nav_push(user_id, m.message_id)
+    if m:
+        await nav_push(user_id, m.message_id)
 
-# ─────────── هندلرها ───────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     add_user(u)
@@ -746,11 +742,15 @@ async def do_recognize_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_mp3_auto(cid, f"{info['title']} {info['artist']}", context, msg, title=info["title"], performer=info["artist"], markup=song_markup(key, info), cover_url=info.get("cover", ""))
     except Exception as e:
         logger.exception(e)
-        try: await safe_delete(status)
-        except Exception: pass
+        try:
+            await safe_delete(status)
+        except Exception:
+            pass
         await msg.reply_text(box("🔵 خطا", "خطایی رخ داد، دوباره تلاش کن."), parse_mode="HTML")
     finally:
-        rm(in_path); rm(wav_path); cleanup_base(base)
+        rm(in_path)
+        rm(wav_path)
+        cleanup_base(base)
 
 async def do_search_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str):
     msg = update.message
@@ -759,9 +759,10 @@ async def do_search_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE,
     url = find_url(query)
     if url and "spotify.com" in url:
         sq = await asyncio.to_thread(spotify_to_query, url)
-        if sq: query = sq
+        if sq:
+            query = sq
     elif url:
-        query = url  # yt-dlp خودش لینک را هندل می‌کند
+        query = url
     processing = await msg.reply_text(box("🔵 جست‌وجو", f"⏳ دنبال <b>{html.escape(query[:60])}</b> می‌گردم..."), parse_mode="HTML")
     try:
         tracks = await search_tracks(query, limit=6)
@@ -779,8 +780,10 @@ async def do_search_and_send(update: Update, context: ContextTypes.DEFAULT_TYPE,
             await msg.reply_text(box("🔵 نتیجه", "😞 دانلود نشد. عبارت دیگری را امتحان کن."), parse_mode="HTML", **qp(msg))
     except Exception as e:
         logger.exception(e)
-        try: await safe_delete(processing)
-        except Exception: pass
+        try:
+            await safe_delete(processing)
+        except Exception:
+            pass
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -793,7 +796,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_banned(uid):
         await msg.reply_text("⛔️ شما بن شده‌اید.")
         return
-    # برادکست ادمین
     if uid in ADMIN_IDS and uid in broadcast_wait and txt not in ["◀️ انصراف"]:
         broadcast_wait.discard(uid)
         users = get_all_users()
@@ -808,36 +810,45 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 continue
         await msg.reply_text(box("🔵 برادکست", f"✅ به {sent} نفر رسید."))
         return
-    # پشتیبانی
     if uid in support_wait and txt != "💬 پشتیبانی":
         support_wait.discard(uid)
         await msg.reply_text(box("🔵 پشتیبانی", "✅ پیامت ثبت شد و به ادمین رسید. زود جواب می‌دیم. 🙏"), parse_mode="HTML", reply_markup=get_main_reply())
         for adm in ADMIN_IDS:
-            try: await context.bot.send_message(adm, f"📩 پشتیبانی از <code>{uid}</code>:\n{html.escape(txt[:1000])}", parse_mode="HTML")
-            except Exception: pass
+            try:
+                await context.bot.send_message(adm, f"📩 پشتیبانی از <code>{uid}</code>:\n{html.escape(txt[:1000])}", parse_mode="HTML")
+            except Exception:
+                pass
         return
     if not await check_join(update, context):
         return
     if txt.startswith("/start"):
-        await cmd_start(update, context); return
+        await cmd_start(update, context)
+        return
     if txt.startswith("/admin"):
-        await cmd_admin(update, context); return
+        await cmd_admin(update, context)
+        return
     if txt.startswith("/help"):
-        await cmd_help(update, context); return
+        await cmd_help(update, context)
+        return
     if txt == "🎧 تشخیص آهنگ":
-        await msg.reply_text(box("🔵 تشخیص", "یه ویس ۱۰ تا ۶۰ ثانیه‌ای بفرست 🎤"), parse_mode="HTML"); return
+        await msg.reply_text(box("🔵 تشخیص", "یه ویس ۱۰ تا ۶۰ ثانیه‌ای بفرست 🎤"), parse_mode="HTML")
+        return
     if txt == "🔃 جست‌وجوی آهنگ":
         search_wait.add(uid)
-        await msg.reply_text(box("🔵 جست‌وجو", "اسم آهنگ + خواننده را بفرست. مثال:\n<code>شادمهر عقیلی خیالی نیست</code>"), parse_mode="HTML"); return
+        await msg.reply_text(box("🔵 جست‌وجو", "اسم آهنگ + خواننده را بفرست. مثال:\n<code>شادمهر عقیلی خیالی نیست</code>"), parse_mode="HTML")
+        return
     if txt in ["📅 تاریخچه", "🧾 آهنگ‌های من"]:
-        await send_history(context, uid, cid); return
+        await send_history(context, uid, cid)
+        return
     if txt == "📁 علاقه‌مندی‌ها":
-        await send_favs(context, uid, cid); return
+        await send_favs(context, uid, cid)
+        return
     if txt == "🗑 پاک کردن تاریخچه":
         clear_history(uid)
         await clear_nav(context, uid, cid)
-        m = await safe_send_message(context, cid, box("🔵 پاک شد", "🗑 تاریخچه و علاقه‌مندی‌های خراب پاک شد. ✅"))
-        if m: await nav_push(uid, m.message_id)
+        m = await safe_send_message(context, cid, box("🔵 پاک شد", "🗑 تاریخچه پاک شد. ✅"))
+        if m:
+            await nav_push(uid, m.message_id)
         return
     if txt == "👤 پروفایل من":
         p = get_user_profile(uid)
@@ -847,13 +858,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await nav_push(uid, m.message_id)
         return
     if txt == "📖 راهنما":
-        await cmd_help(update, context); return
+        await cmd_help(update, context)
+        return
     if txt == "💬 پشتیبانی":
         support_wait.add(uid)
-        await msg.reply_text(box("🔵 پشتیبانی", "پیامت را بنویس تا به ادمین بفرستم 👇"), parse_mode="HTML"); return
+        await msg.reply_text(box("🔵 پشتیبانی", "پیامت را بنویس تا به ادمین بفرستم 👇"), parse_mode="HTML")
+        return
     if txt == "🌐 Language / زبان":
-        await msg.reply_text(box("🔵 زبان", "🇮🇷 فعلاً فقط فارسی پشتیبانی می‌شود."), parse_mode="HTML"); return
-    # متن عادی = جست‌وجو
+        await msg.reply_text(box("🔵 زبان", "🇮🇷 فعلاً فقط فارسی پشتیبانی می‌شود."), parse_mode="HTML")
+        return
     search_wait.discard(uid)
     await do_search_and_send(update, context, txt)
 
@@ -861,8 +874,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not q:
         return
-    try: await q.answer()
-    except Exception: pass
+    try:
+        await q.answer()
+    except Exception:
+        pass
     uid = q.from_user.id
     cid = q.message.chat_id if q.message else uid
     data = q.data or ""
@@ -873,66 +888,80 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if data == "cancel_action":
             await clear_nav(context, uid, cid)
-            try: await q.message.delete()
-            except Exception: pass
+            try:
+                await q.message.delete()
+            except Exception:
+                pass
             return
         if data in ["cancel_broadcast", "admin_back"]:
             broadcast_wait.discard(uid)
-            try: await q.message.edit_text(box("🔵 پنل ادمین", "یکی را انتخاب کن 👇"), parse_mode="HTML", reply_markup=get_admin_panel())
-            except Exception: pass
+            try:
+                await q.message.edit_text(box("🔵 پنل ادمین", "یکی را انتخاب کن 👇"), parse_mode="HTML", reply_markup=get_admin_panel())
+            except Exception:
+                pass
             return
         if data == "show_history":
-            await send_history(context, uid, cid); return
+            await send_history(context, uid, cid)
+            return
         if data == "show_favs":
-            await send_favs(context, uid, cid); return
+            await send_favs(context, uid, cid)
+            return
         if data == "admin_stats":
-            if uid not in ADMIN_IDS: return
+            if uid not in ADMIN_IDS:
+                return
             total, starts, proc = get_stats()
             await q.message.edit_text(box("🔵 آمار کلی", f"👥 کاربر: {total}\n🚀 استارت: {starts}\n🎶 پردازش: {proc}"), parse_mode="HTML", reply_markup=get_admin_panel())
             return
         if data == "admin_daily":
-            if uid not in ADMIN_IDS: return
+            if uid not in ADMIN_IDS:
+                return
             await q.message.edit_text(format_daily_text(), parse_mode="HTML", reply_markup=get_admin_panel())
             return
         if data.startswith("admin_users:"):
-            if uid not in ADMIN_IDS: return
+            if uid not in ADMIN_IDS:
+                return
             page = int(data.split(":")[1])
             total = count_users()
             rows = get_users_page(page)
             await q.message.edit_text(format_users_text(rows, page, total), parse_mode="HTML", reply_markup=users_markup(page, total))
             return
         if data == "admin_bans":
-            if uid not in ADMIN_IDS: return
+            if uid not in ADMIN_IDS:
+                return
             bans = get_bans()
             body = "\n".join([f"• <code>{b}</code> | {html.escape(str(r or ''))}" for b, r in bans[:20]]) if bans else "کسی بن نیست ✅"
             await q.message.edit_text(box("🔵 لیست بن", body, "برای آنبن: /unban آیدی"), parse_mode="HTML", reply_markup=get_admin_panel())
             return
         if data == "admin_broadcast":
-            if uid not in ADMIN_IDS: return
+            if uid not in ADMIN_IDS:
+                return
             broadcast_wait.add(uid)
             await q.message.edit_text(box("🔵 ارسال همگانی", "متن بعدی‌ات به همه ارسال می‌شود 👇"), parse_mode="HTML", reply_markup=get_cancel_keyboard())
             return
         if data.startswith("fav_"):
             hid = int(data.split("_")[1])
             now_fav = toggle_fav(uid, hid)
-            try: await q.answer("❤️ شد" if now_fav else "🤍 شد")
-            except Exception: pass
-            # کیبورد همین پیام را تازه کن
+            try:
+                await q.answer("❤️ شد" if now_fav else "🤍 شد")
+            except Exception:
+                pass
             txt = (q.message.text or "")
             is_fav_view = "علاقه‌مندی" in txt
             rows = get_favs(uid) if is_fav_view else get_history(uid)
-            # اگر از علاقه‌مندی آنفاو کرد، لیست را کامل رفرش کن
             if is_fav_view:
                 await send_favs(context, uid, cid)
             else:
-                try: await q.message.edit_reply_markup(reply_markup=build_history_keyboard(rows, uid))
-                except Exception: pass
+                try:
+                    await q.message.edit_reply_markup(reply_markup=build_history_keyboard(rows, uid))
+                except Exception:
+                    pass
             return
         if data.startswith("hist_"):
             hid = int(data.split("_")[1])
             row = get_history_one(uid, hid)
             if not row:
-                await q.answer("پیدا نشد", show_alert=True); return
+                await q.answer("پیدا نشد", show_alert=True)
+                return
             _, title, artist, cover = row
             await context.bot.send_chat_action(cid, "upload_document")
             await send_mp3_auto(cid, f"{title} {artist}".strip(), context, q.message, title=title, performer=artist or None, cover_url=cover)
@@ -941,10 +970,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             key = data.split(":", 1)[1]
             info = pending.get(key)
             if not info:
-                await q.answer("منقضی شده", show_alert=True); return
+                await q.answer("منقضی شده", show_alert=True)
+                return
             lyr = await asyncio.to_thread(fetch_lyrics, info["title"], info["artist"])
             if not lyr:
-                await q.answer("متنی پیدا نشد", show_alert=True); return
+                await q.answer("متنی پیدا نشد", show_alert=True)
+                return
             lyr = lyr[:3500]
             await safe_send_message(context, cid, box("🔵 متن ترانه", html.escape(f"{info['title']} — {info['artist']}") + f"\n\n{html.escape(lyr)}"))
             return
@@ -952,10 +983,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             key = data.split(":", 1)[1]
             info = pending.get(key)
             if not info:
-                await q.answer("منقضی شده", show_alert=True); return
+                await q.answer("منقضی شده", show_alert=True)
+                return
             tracks = await search_tracks(info["artist"], limit=6)
             if not tracks:
-                await q.answer("چیزی پیدا نشد", show_alert=True); return
+                await q.answer("چیزی پیدا نشد", show_alert=True)
+                return
             lines = [f"{i}. 🎵 <b>{html.escape(t)}</b>\n👤 {html.escape(a)}" for i, (t, a) in enumerate(tracks, 1)]
             await safe_send_message(context, cid, box("🔵 هنرمند", "\n\n".join(lines)))
             return
@@ -963,10 +996,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             key = data.split(":", 1)[1]
             info = pending.get(key)
             if not info:
-                await q.answer("منقضی شده", show_alert=True); return
+                await q.answer("منقضی شده", show_alert=True)
+                return
             tracks = await search_tracks(f"{info['title']} {info['artist']}", limit=6)
             if len(tracks) < 2:
-                await q.answer("گزینه دیگری نیست", show_alert=True); return
+                await q.answer("گزینه دیگری نیست", show_alert=True)
+                return
             lines = [f"{i}. 🎵 <b>{html.escape(t)}</b>\n👤 {html.escape(a)}" for i, (t, a) in enumerate(tracks[1:], 1)]
             await safe_send_message(context, cid, box("🔵 حدس‌های دیگر", "\n\n".join(lines) + "\n\nاسم درست را بفرست تا دانلود کنم 👇"))
             return
@@ -985,10 +1020,11 @@ async def on_admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         unban_user(int(parts[1]))
         await update.message.reply_text(f"✅ {parts[1]} آنبن شد.")
 
-# هلس‌چک برای هاست
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
     def log_message(self, *a):
         pass
 
@@ -1007,7 +1043,7 @@ def main():
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler(["ban", "unban"], on_admin_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO | filters.Document.audio, do_recognize_flow))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO | filters.Document.ALL, do_recognize_flow))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     async def post_init(a):
         try:
