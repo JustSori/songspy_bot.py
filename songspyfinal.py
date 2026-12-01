@@ -4,13 +4,14 @@ import glob
 import json
 import time
 import html
+import secrets
 import asyncio
 import logging
 import sqlite3
 import subprocess
 import urllib.request
 from urllib.parse import quote_plus
-from threading import Thread
+from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from telegram import (
@@ -31,6 +32,7 @@ BOT_NAME = os.getenv("BOT_NAME", "MusicYab")
 
 MAX_BYTES = 49 * 1024 * 1024
 PENDING_TTL = 1800  # ۳۰ دقیقه
+JUNK_EXT = (".part", ".json", ".ytdl", ".tmp")
 
 if not BOT_TOKEN or len(BOT_TOKEN) < 20:
     raise ValueError("BOT_TOKEN را در Environment ست کن")
@@ -38,13 +40,16 @@ if not BOT_TOKEN or len(BOT_TOKEN) < 20:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# ───────────────────────── دیتابیس (thread-safe) ─────────────────────────
 con = sqlite3.connect("users.db", check_same_thread=False)
-cur = con.cursor()
-cur.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
-cur.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, file_id TEXT, ftype TEXT)")
-con.commit()
+db_lock = Lock()
+with db_lock:
+    con.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
+    con.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, file_id TEXT, ftype TEXT)")
+    con.commit()
 
 pending = {}
+timers = {}
 URL_RE = re.compile(r'https?://[^\s]+')
 
 
@@ -59,18 +64,28 @@ def qp(msg):
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
+def new_token():
+    return secrets.token_hex(4)  # ۸ کاراکتر، callback_data همیشه کوتاه می‌مونه
+
+
 def add_user(user_id):
     try:
-        cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        con.commit()
-    except Exception:
-        pass
+        with db_lock:
+            con.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+            con.commit()
+    except Exception as e:
+        logger.error(e)
+
+
+def count_users():
+    with db_lock:
+        return con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
 
 
 def cache_get(key):
     try:
-        cur.execute("SELECT file_id FROM cache WHERE key=?", (key,))
-        r = cur.fetchone()
+        with db_lock:
+            r = con.execute("SELECT file_id FROM cache WHERE key=?", (key,)).fetchone()
         return r[0] if r else None
     except Exception:
         return None
@@ -78,8 +93,18 @@ def cache_get(key):
 
 def cache_set(key, file_id):
     try:
-        cur.execute("INSERT OR REPLACE INTO cache (key, file_id, ftype) VALUES (?,?,?)", (key, file_id, "file"))
-        con.commit()
+        with db_lock:
+            con.execute("INSERT OR REPLACE INTO cache (key, file_id, ftype) VALUES (?,?,?)", (key, file_id, "file"))
+            con.commit()
+    except Exception as e:
+        logger.error(e)
+
+
+def cache_del(key):
+    try:
+        with db_lock:
+            con.execute("DELETE FROM cache WHERE key=?", (key,))
+            con.commit()
     except Exception:
         pass
 
@@ -109,8 +134,13 @@ def cleanup_base(base):
         rm(x)
 
 
+def good_files(base):
+    return [c for c in glob.glob(f"temp/{base}.*") if not c.endswith(JUNK_EXT)]
+
+
 # ───────────────────────── نگهداری وضعیت (pending) ─────────────────────────
 def expire(key):
+    timers.pop(key, None)
     p = pending.pop(key, None)
     if p:
         rm(p.get("audio"))
@@ -121,22 +151,32 @@ def register(key, data):
     if old and old.get("audio") and old.get("audio") != data.get("audio"):
         rm(old["audio"])
     pending[key] = data
+    # تایمر قبلی لغو می‌شه تا pending زودتر از موعد پاک نشه
+    t = timers.pop(key, None)
+    if t:
+        t.cancel()
     try:
-        asyncio.get_running_loop().call_later(PENDING_TTL, expire, key)
+        timers[key] = asyncio.get_running_loop().call_later(PENDING_TTL, expire, key)
     except Exception:
         pass
 
 
-# ───────────────────────── دانلود / تبدیل (sync، داخل thread اجرا می‌شن) ─────────────────────────
+# ───────────────────────── دانلود / تبدیل (sync، داخل thread) ─────────────────────────
 def run_cmd(cmd, timeout):
+    """اجرا و لاگ خطا. True اگه returncode صفر باشه."""
     try:
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            logger.error("CMD failed (%s): %s", " ".join(cmd[:2]), (r.stderr or "")[-800:])
+            return False
+        return True
     except Exception as e:
-        logger.error(e)
+        logger.error("CMD error (%s): %s", " ".join(cmd[:2]), e)
+        return False
 
 
 def yt_base():
-    cmd = ["yt-dlp"]
+    cmd = ["yt-dlp", "--socket-timeout", "20", "--retries", "3"]
     if os.path.exists("cookies.txt"):
         cmd += ["--cookies", "cookies.txt"]
     return cmd
@@ -150,17 +190,28 @@ def extract_audio(inp, out, start=0, dur=60):
     run_cmd(cmd, 120)
 
 
-def download_song_file(query, base):
-    os.makedirs("temp", exist_ok=True)
-    tmpl = f"temp/{base}.%(ext)s"
-    cmd = yt_base() + ["-x", "--audio-format", "mp3", "--no-playlist", "--quiet", "--no-warnings",
-                       "-o", tmpl, f"ytsearch1:{query}"]
-    run_cmd(cmd, 120)
-    for f in glob.glob(f"temp/{base}.*"):
+def pick_audio(base):
+    cands = good_files(base)
+    for f in cands:
         if f.endswith(".mp3"):
             return f
-    c = glob.glob(f"temp/{base}.*")
-    return c[0] if c else ""
+    return cands[0] if cands else ""
+
+
+def download_song_file(query, base):
+    """اول یوتیوب، اگه نشد ساندکلود."""
+    os.makedirs("temp", exist_ok=True)
+    tmpl = f"temp/{base}.%(ext)s"
+    for src in ("ytsearch1", "scsearch1"):
+        cmd = yt_base() + ["-x", "--audio-format", "mp3", "--no-playlist", "--quiet", "--no-warnings",
+                           "--max-filesize", "48M", "-o", tmpl, f"{src}:{query}"]
+        run_cmd(cmd, 120)
+        f = pick_audio(base)
+        if f and os.path.exists(f) and os.path.getsize(f) > 0:
+            return f
+        cleanup_base(base)
+        logger.warning("download via %s failed for: %s", src, query)
+    return ""
 
 
 def download_video_file(url, base):
@@ -170,7 +221,7 @@ def download_video_file(url, base):
                        "--no-playlist", "--quiet", "--no-warnings", "--max-filesize", "48M",
                        "-o", tmpl, url]
     run_cmd(cmd, 180)
-    cands = [c for c in glob.glob(f"temp/{base}.*") if not c.endswith((".part", ".json"))]
+    cands = good_files(base)
     for ext in (".mp4", ".mkv", ".webm", ".mov"):
         for f in cands:
             if f.endswith(ext):
@@ -184,11 +235,7 @@ def download_audio_link(url, base):
     cmd = yt_base() + ["-x", "--audio-format", "mp3", "--no-playlist", "--quiet", "--no-warnings",
                        "--max-filesize", "48M", "-o", tmpl, url]
     run_cmd(cmd, 180)
-    cands = [c for c in glob.glob(f"temp/{base}.*") if not c.endswith((".part", ".json"))]
-    for f in cands:
-        if f.endswith(".mp3"):
-            return f
-    return cands[0] if cands else ""
+    return pick_audio(base)
 
 
 def http_json(url):
@@ -288,39 +335,50 @@ def audio_markup(key):
     ]])
 
 
-# ───────────────────────── عضویت اجباری ─────────────────────────
+# ───────────────────────── عضویت اجباری (پیام + دکمه) ─────────────────────────
 async def check_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not FORCE_CHANNEL:
         return True
     try:
         m = await context.bot.get_chat_member(FORCE_CHANNEL, update.effective_user.id)
-        if m.status in ["member", "administrator", "creator"]:
+        if m.status in ("member", "administrator", "creator", "restricted"):
             return True
-        kb = [[InlineKeyboardButton("🔔 عضویت در کانال", url=f"https://t.me/{FORCE_CHANNEL.replace('@', '')}")]]
-        await update.message.reply_text("🔒 برای استفاده، اول در کانال عضو شو 👇",
-                                        reply_markup=InlineKeyboardMarkup(kb), **qp(update.message))
-        return False
-    except Exception:
+    except Exception as e:
+        logger.error("check_join: %s", e)
         return True
+
+    text = "🔒 برای استفاده، اول در کانال عضو شو 👇"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🔔 عضویت در کانال", url=f"https://t.me/{FORCE_CHANNEL.replace('@', '')}")]])
+    if update.callback_query:
+        await update.callback_query.answer("🔒 اول در کانال عضو شو", show_alert=True)
+    elif update.message:
+        await update.message.reply_text(text, reply_markup=kb, **qp(update.message))
+    return False
 
 
 # ───────────────────────── ارسال MP3 ─────────────────────────
 async def send_mp3_auto(chat_id, query, context, reply_to_msg, title=None, performer=None, markup=None):
     caption = f"@{context.bot.username}"
     ckey = f"mp3:{query.lower().strip()}"
+
     fid = cache_get(ckey)
     if fid:
         try:
             await context.bot.send_audio(chat_id, audio=fid, caption=caption, reply_markup=markup, **qp(reply_to_msg))
             return True
-        except Exception:
-            pass
-    base = f"s_{chat_id}_{reply_to_msg.message_id}_{int(time.time() * 1000)}"
-    path = await asyncio.to_thread(download_song_file, query, base)
-    if not path or not os.path.exists(path) or os.path.getsize(path) > MAX_BYTES:
-        cleanup_base(base)
-        return False
+        except Exception as e:
+            logger.warning("cached file_id invalid: %s", e)
+            cache_del(ckey)
+
+    base = f"s_{new_token()}_{int(time.time() * 1000)}"
     try:
+        path = await asyncio.to_thread(download_song_file, query, base)
+        if not path or not os.path.exists(path):
+            return False
+        if os.path.getsize(path) > MAX_BYTES:
+            logger.warning("file too large: %s", query)
+            return False
         with open(path, "rb") as f:
             sent = await context.bot.send_audio(
                 chat_id, audio=f,
@@ -330,9 +388,12 @@ async def send_mp3_auto(chat_id, query, context, reply_to_msg, title=None, perfo
             )
         if sent and sent.audio:
             cache_set(ckey, sent.audio.file_id)
+        return True
+    except Exception as e:
+        logger.exception(e)
+        return False
     finally:
         cleanup_base(base)
-    return True
 
 
 # ───────────────────────── دستورات ─────────────────────────
@@ -351,8 +412,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    cur.execute("SELECT COUNT(*) FROM users")
-    await update.message.reply_text(f"📊 کاربران: {cur.fetchone()[0]}", **qp(update.message))
+    n = await asyncio.to_thread(count_users)
+    await update.message.reply_text(f"📊 کاربران: {n}", **qp(update.message))
 
 
 # ───────────────────────── ویس / آهنگ / ویدیو ─────────────────────────
@@ -364,26 +425,25 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await m.reply_text("🎧 دارم گوش می‌دم... ⏳", **qp(m))
 
     if m.voice:
-        file_obj = await m.voice.get_file()
-        ext = "ogg"
+        file_obj, ext = await m.voice.get_file(), "ogg"
     elif m.audio:
-        file_obj = await m.audio.get_file()
-        ext = "mp3"
+        file_obj, ext = await m.audio.get_file(), "mp3"
     elif m.video:
-        file_obj = await m.video.get_file()
-        ext = "mp4"
+        file_obj, ext = await m.video.get_file(), "mp4"
     elif m.video_note:
-        file_obj = await m.video_note.get_file()
-        ext = "mp4"
+        file_obj, ext = await m.video_note.get_file(), "mp4"
     elif m.document:
         file_obj = await m.document.get_file()
-        ext = "bin"
+        name = m.document.file_name or ""
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else "bin"
+        if not re.fullmatch(r"[a-z0-9]{1,5}", ext):
+            ext = "bin"
     else:
         await msg.edit_text("⚠️ این فرمت پشتیبانی نمی‌شه 🎧")
         return
 
     os.makedirs("temp", exist_ok=True)
-    key = f"{update.effective_user.id}_{m.message_id}"
+    key = new_token()
     raw_path = f"temp/{key}_raw.{ext}"
     apath = f"temp/{key}_a.mp3"
     try:
@@ -422,8 +482,9 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str):
     m = update.message
     chat_id = update.effective_chat.id
-    key = f"{update.effective_user.id}_{m.message_id}"
+    key = new_token()
     base = f"lk_{key}"
+    os.makedirs("temp", exist_ok=True)
     apath = f"temp/{base}_a.mp3"
     status = await m.reply_text("🔗 لینک رو گرفتم، دارم دانلود می‌کنم... ⏳", **qp(m))
 
@@ -524,13 +585,12 @@ async def handle_text_song(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not results:
             await msg.edit_text("😕 چیزی پیدا نکردم ⚠️")
             return
-        key = f"{update.effective_user.id}_{m.message_id}"
+        key = new_token()
         register(key, {"title": text, "artist": "", "query": text, "audio": None,
                        "attempt": 0, "results": results})
         rows = [[InlineKeyboardButton(f"{t} — {a}"[:64], callback_data=f"dl:{key}:{i}")]
                 for i, (t, a) in enumerate(results)]
         await safe_delete(msg)
-        # ایموجی تنها به‌صورت بزرگ نمایش داده می‌شه (مثل تصویر)
         await m.reply_text("🔍", reply_markup=InlineKeyboardMarkup(rows), **qp(m))
     except Exception as e:
         logger.error(e)
@@ -540,9 +600,12 @@ async def handle_text_song(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ───────────────────────── دکمه‌ها ─────────────────────────
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     data = q.data or ""
     chat_id = q.message.chat_id
+
+    # توجه: q.answer() فقط یک‌بار قابل‌قبوله؛ برای alert باید به‌جای answer ساده صدا زده بشه
+    if not await check_join(update, context):
+        return
 
     # متن ترانه
     if data.startswith("ly:"):
@@ -550,6 +613,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not p:
             await q.answer("⏰ منقضی شده، دوباره بفرست 🔄", show_alert=True)
             return
+        await q.answer()
         wait = await context.bot.send_message(chat_id, "📝 دارم متن آهنگ رو میارم... ⏳", **qp(q.message))
         lyr = await asyncio.to_thread(fetch_lyrics, p["title"], p["artist"])
         await safe_delete(wait)
@@ -570,6 +634,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not results:
             await q.answer("😕 چیزی پیدا نشد", show_alert=True)
             return
+        await q.answer()
         p["results"] = results
         rows = [[InlineKeyboardButton(f"🎵 {t} — {a}"[:60], callback_data=f"dl:{key}:{i}")]
                 for i, (t, a) in enumerate(results)]
@@ -577,7 +642,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                        reply_markup=InlineKeyboardMarkup(rows), **qp(q.message))
         return
 
-    # دانلود از لیست هنرمند
+    # دانلود از لیست
     if data.startswith("dl:"):
         try:
             _, key, idx = data.split(":")
@@ -585,8 +650,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await q.answer("⏰ منقضی شده، دوباره جستجو کن", show_alert=True)
             return
+        await q.answer()
         wait = await context.bot.send_message(chat_id, f"🎵 {title} — {artist}\n⏳ دارم می‌فرستم... 🎧", **qp(q.message))
-        nkey = f"{key}_{idx}"
+        nkey = new_token()
         register(nkey, {"title": title, "artist": artist, "query": f"{title} {artist}", "audio": None, "attempt": 0})
         ok = await send_mp3_auto(chat_id, f"{title} {artist}", context, q.message, title, artist, audio_markup(nkey))
         await safe_delete(wait)
@@ -601,6 +667,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not p or not p.get("audio") or not os.path.exists(p["audio"]):
             await q.answer("⏰ منقضی شده، دوباره بفرست 🔄", show_alert=True)
             return
+        await q.answer("🔄 دارم دوباره گوش می‌دم...")
         p["attempt"] += 1
         clip = f"temp/{key}_w{p['attempt']}.mp3"
         await asyncio.to_thread(extract_audio, p["audio"], clip, p["attempt"] * 7, 12)
@@ -608,7 +675,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rm(clip)
         new_query = f"{info['title']} {info['artist']}" if info else ""
         if not info or new_query == p["query"]:
-            await q.answer("😕 نتیجه‌ی دیگه‌ای پیدا نشد", show_alert=True)
+            await context.bot.send_message(chat_id, "😕 نتیجه‌ی دیگه‌ای پیدا نشد", **qp(q.message))
             return
         p.update({**info, "query": new_query})
         cap = build_caption(info, p.get("url", ""), context.bot.username)
@@ -625,6 +692,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not ok:
             await context.bot.send_message(chat_id, "⚠️ فایل مستقیم دانلود نشد", **qp(q.message))
         return
+
+    await q.answer()
 
 
 async def on_error(update, context):
