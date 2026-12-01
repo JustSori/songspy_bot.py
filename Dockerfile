@@ -10,5 +10,4 @@ RUN pip install --no-cache-dir -U -r requirements.txt
 
 COPY . .
 
-CMD ["python", "songspyfinal.py
-"]
+CMD ["python", "songspy_bot.py"]
