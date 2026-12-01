@@ -1,4 +1,3 @@
-python-telegram-bot[webhooks]==21.4
-shazamio==0.7.0
-aiohttp==3.9.5
+python-telegram-bot[webhooks]
+shazamio
 yt-dlp
