@@ -26,6 +26,10 @@ from telegram.ext import (
 )
 from telegram.error import BadRequest, Forbidden
 from shazamio import Shazam
+try:
+    from shazamio import Serialize
+except Exception:
+    Serialize = None
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_ID", "0").split(",") if x.strip().isdigit()]
@@ -437,29 +441,98 @@ def make_audio_thumb(cover_url, tag):
     except Exception:
         return None
 
+def _extract_cover_from_obj(t):
+    try:
+        if isinstance(t, dict):
+            imgs = t.get("images") or {}
+            if isinstance(imgs, dict):
+                return imgs.get("coverart", "") or imgs.get("coverArt", "") or ""
+            return ""
+        imgs = getattr(t, "images", None)
+        if isinstance(imgs, dict):
+            return imgs.get("coverart", "") or ""
+        if imgs is not None:
+            return getattr(imgs, "coverart", "") or getattr(imgs, "coverArt", "") or ""
+        d = getattr(t, "__dict__", {})
+        imgs2 = d.get("images", None)
+        if isinstance(imgs2, dict):
+            return imgs2.get("coverart", "") or ""
+    except Exception:
+        pass
+    return ""
+
 async def recognize(path):
     try:
-        sh = Shazam()
-        fn = getattr(sh, "recognize", None) or sh.recognize_song
-        res = await fn(path)
-        if res and res.get("track"):
-            t = res["track"]
+        async with Shazam() as sh:
+            if hasattr(sh, "recognize"):
+                out = await sh.recognize(path)
+            elif hasattr(sh, "recognize_song"):
+                out = await sh.recognize_song(path)
+            else:
+                logger.error("No recognize method on Shazam object")
+                return None
+        if Serialize is not None:
+            try:
+                s = Serialize.full_track(out)
+                tr = getattr(s, "track", None)
+                if tr:
+                    title = getattr(tr, "title", "نامشخص") or "نامشخص"
+                    artist = getattr(tr, "subtitle", "نامشخص") or "نامشخص"
+                    cover = _extract_cover_from_obj(tr)
+                    url = getattr(tr, "url", "") or ""
+                    if title and title != "نامشخص":
+                        return {"title": title, "artist": artist, "cover": cover, "url": url}
+            except Exception as e:
+                logger.error(f"Serialize.full_track failed: {e}")
+        if isinstance(out, dict) and out.get("track"):
+            t = out["track"]
             return {"title": t.get("title", "نامشخص"), "artist": t.get("subtitle", "نامشخص"), "cover": (t.get("images") or {}).get("coverart", ""), "url": t.get("url", "")}
+        tr = getattr(out, "track", None)
+        if tr:
+            title = getattr(tr, "title", "نامشخص") or "نامشخص"
+            artist = getattr(tr, "subtitle", "نامشخص") or "نامشخص"
+            return {"title": title, "artist": artist, "cover": _extract_cover_from_obj(tr), "url": getattr(tr, "url", "") or ""}
     except Exception as e:
-        logger.error(e)
+        logger.error(f"recognize failed: {e}")
     return None
 
 async def search_tracks(text, limit=6):
     out = []
     try:
-        res = await Shazam().search_track(text, limit=limit)
-        hits = (res or {}).get("tracks", {}).get("hits", [])
-        for h in hits:
-            d = h.get("heading", {}) or {}
-            if d.get("title"):
-                out.append((d.get("title", ""), d.get("subtitle", "")))
+        async with Shazam() as sh:
+            if hasattr(sh, "search_tracks_via_itunes"):
+                try:
+                    tracks = await sh.search_tracks_via_itunes(text, limit=limit)
+                except TypeError:
+                    tracks = await sh.search_tracks_via_itunes(text)
+                for t in (tracks or [])[:limit]:
+                    try:
+                        if isinstance(t, dict):
+                            title = t.get("title", "") or t.get("track", "") or ""
+                            artist = t.get("subtitle", "") or t.get("artist", "") or ""
+                        else:
+                            title = getattr(t, "title", "") or ""
+                            artist = getattr(t, "subtitle", "") or getattr(t, "artist", "") or ""
+                            if not title:
+                                d = getattr(t, "__dict__", {})
+                                title = d.get("title", "") or ""
+                                artist = d.get("subtitle", "") or artist
+                        if title:
+                            out.append((title, artist))
+                    except Exception:
+                        continue
+                return out
+            if hasattr(sh, "search_track"):
+                res = await sh.search_track(query=text, limit=limit)
+                hits = (res or {}).get("tracks", {}).get("hits", [])
+                for h in hits:
+                    d = h.get("heading", {}) or {}
+                    if d.get("title"):
+                        out.append((d.get("title", ""), d.get("subtitle", "")))
+                return out
+            logger.error("No search method on Shazam object")
     except Exception as e:
-        logger.error(e)
+        logger.error(f"search_tracks failed: {e}")
     return out
 
 def build_caption(info, src_url, bot_username):
@@ -738,7 +811,6 @@ async def do_recognize_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         inc_usage()
         key = new_token()
         register(key, {"title": info["title"], "artist": info["artist"], "cover": info.get("cover", ""), "url": info.get("url", "")})
-        cap = build_caption(info, info.get("url", ""), context.bot.username)
         await send_mp3_auto(cid, f"{info['title']} {info['artist']}", context, msg, title=info["title"], performer=info["artist"], markup=song_markup(key, info), cover_url=info.get("cover", ""))
     except Exception as e:
         logger.exception(e)
