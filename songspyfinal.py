@@ -644,4 +644,4 @@ async def send_favs(context, user_id, chat_id):
     rows = get_favs(user_id)
     await clear_nav(context, user_id, chat_id)
     if not rows:
-        m = await context.bot.send_message(chat_id, box("🔵 علاقه‌مندی‌ها", "هنوز علاقه‌مندی نداری. از لیست آهنگ‌ها روی 🤍 بزن. 👇"), parse_mode="HTML
+        m = await context.bot.send_message(chat_id, box("🔵 علاقه‌مندی‌ها", "هنوز علاقه‌مندی نداری. از لیست آهنگ‌ها روی 🤍 بزن. 👇"), parse_mode="HTML")
